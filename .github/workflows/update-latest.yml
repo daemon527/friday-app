@@ -2,7 +2,7 @@ name: Update Latest Release JSON
 
 on:
   release:
-    types: [published, edited, released]
+    types: [published, edited, released, prereleased]
   workflow_dispatch:
 
 permissions:
@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch latest GitHub release and generate latest.json
+      - name: Fetch newest APK release and generate latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TARGET_REPO: ${{ github.repository }}
@@ -25,8 +25,35 @@ jobs:
             const repo = process.env.TARGET_REPO;
             const token = process.env.GH_TOKEN;
 
+            function parseSemver(tag) {
+              return String(tag || "0.0.0")
+                .replace(/^v/i, "")
+                .split(/[^0-9]+/)
+                .map(n => parseInt(n, 10) || 0);
+            }
+            function compareSemver(a, b) {
+              const pa = parseSemver(a);
+              const pb = parseSemver(b);
+              const len = Math.max(pa.length, pb.length);
+              for (let i = 0; i < len; i++) {
+                const diff = (pa[i] || 0) - (pb[i] || 0);
+                if (diff !== 0) return diff;
+              }
+              return 0;
+            }
+            function pickApk(assets) {
+              const apks = (Array.isArray(assets) ? assets : [])
+                .filter(a => a && typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk"));
+              return (
+                apks.find(a => /friday/i.test(a.name) && !/debug/i.test(a.name)) ||
+                apks.find(a => !/debug/i.test(a.name)) ||
+                apks[0] ||
+                null
+              );
+            }
+
             (async () => {
-              const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+              const res = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=15`, {
                 headers: {
                   "Accept": "application/vnd.github+json",
                   "Authorization": `Bearer ${token}`,
@@ -36,17 +63,32 @@ jobs:
               if (!res.ok) {
                 throw new Error(`GitHub API error: HTTP ${res.status}`);
               }
-              const rel = await res.json();
-              const assets = Array.isArray(rel.assets) ? rel.assets : [];
-              const apks = assets.filter(a => a && typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk"));
-              const apk =
-                apks.find(a => /friday/i.test(a.name) && !/debug/i.test(a.name)) ||
-                apks.find(a => !/debug/i.test(a.name)) ||
-                apks[0] ||
-                null;
+              const list = await res.json();
+              const published = (Array.isArray(list) ? list : []).filter(r => r && !r.draft && r.tag_name);
+              if (published.length === 0) {
+                throw new Error("No published releases found in repository.");
+              }
 
+              const candidates = published.map(r => {
+                const apk = pickApk(r.assets);
+                return { rel: r, apk, hasApk: Boolean(apk) };
+              });
+
+              // Prefer releases with an attached APK, then stable over prerelease, then highest semver
+              candidates.sort((a, b) => {
+                if (a.hasApk !== b.hasApk) return a.hasApk ? -1 : 1;
+                if (Boolean(a.rel.prerelease) !== Boolean(b.rel.prerelease)) {
+                  return a.rel.prerelease ? 1 : -1;
+                }
+                return compareSemver(b.rel.tag_name, a.rel.tag_name);
+              });
+
+              const best = candidates[0];
+              const rel = best.rel;
+              const apk = best.apk;
               const tagName = String(rel.tag_name || "").trim();
               const sizeBytes = apk ? Number(apk.size || 0) : 0;
+
               const payload = {
                 tag_name: tagName,
                 version: tagName.replace(/^v/i, ""),
@@ -58,7 +100,7 @@ jobs:
                 release_url: String(rel.html_url || `https://github.com/${repo}/releases/latest`),
                 size_bytes: sizeBytes,
                 size_mb: sizeBytes > 0 ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB` : "",
-                published_at: String(rel.published_at || ""),
+                published_at: String(rel.published_at || rel.created_at || ""),
                 updated_at: new Date().toISOString()
               };
 
