@@ -1,0 +1,83 @@
+name: Update Latest Release JSON
+
+on:
+  release:
+    types: [published, edited, released]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  generate-latest-json:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest GitHub release and generate latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const repo = process.env.TARGET_REPO;
+            const token = process.env.GH_TOKEN;
+
+            (async () => {
+              const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+                headers: {
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": `Bearer ${token}`,
+                  "User-Agent": "Friday-Release-Action"
+                }
+              });
+              if (!res.ok) {
+                throw new Error(`GitHub API error: HTTP ${res.status}`);
+              }
+              const rel = await res.json();
+              const assets = Array.isArray(rel.assets) ? rel.assets : [];
+              const apks = assets.filter(a => a && typeof a.name === "string" && a.name.toLowerCase().endsWith(".apk"));
+              const apk =
+                apks.find(a => /friday/i.test(a.name) && !/debug/i.test(a.name)) ||
+                apks.find(a => !/debug/i.test(a.name)) ||
+                apks[0] ||
+                null;
+
+              const tagName = String(rel.tag_name || "").trim();
+              const sizeBytes = apk ? Number(apk.size || 0) : 0;
+              const payload = {
+                tag_name: tagName,
+                version: tagName.replace(/^v/i, ""),
+                release_name: String(rel.name || tagName).trim(),
+                apk_name: apk ? String(apk.name) : "",
+                download_url: apk
+                  ? String(apk.browser_download_url)
+                  : String(rel.html_url || `https://github.com/${repo}/releases/latest`),
+                release_url: String(rel.html_url || `https://github.com/${repo}/releases/latest`),
+                size_bytes: sizeBytes,
+                size_mb: sizeBytes > 0 ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB` : "",
+                published_at: String(rel.published_at || ""),
+                updated_at: new Date().toISOString()
+              };
+
+              fs.writeFileSync("latest.json", JSON.stringify(payload, null, 2) + "\n", "utf8");
+              console.log("Generated latest.json:", payload);
+            })().catch(err => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
+
+      - name: Commit and push latest.json if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add latest.json
+          if git diff --cached --quiet; then
+            echo "latest.json is already up to date."
+          else
+            git commit -m "chore: update latest.json from latest release"
+            git push
+          fi
